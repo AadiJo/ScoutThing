@@ -86,6 +86,7 @@ class RunDir:
         self.facts_json = path / "facts.json"
         self.overlay = path / "overlay.mp4"
         self.grade_json = path / "grade.json"
+        self.review_json = path / "review.json"
 
     @property
     def video(self) -> Path:

@@ -21,6 +21,7 @@ from scout.annotate.server import serve
 from scout.assets import ROOT, fetch_assets
 from scout.bench import BenchRefusedError, run_bench
 from scout.pipeline import BY_NAME, STAGES
+from scout.review.server import serve as serve_review
 from scout.run import RunDir, prepare_run, print_validation, run_pipeline, run_stage, stage_state
 from scout.schemas.manifest import Manifest
 from scout.schemas.video import VideoInfo
@@ -127,6 +128,23 @@ def annotate(
         raise typer.BadParameter(f"{run_dir} is missing {', '.join(missing)}; run scout first")
     stem = Path(VideoInfo.load(rd.video_json).source_path).stem
     serve(rd, truth or TRUTH_DIR / f"{stem}.json", host, port)
+
+
+@app.command()
+def review(
+    run_dir: RunPath,
+    port: Annotated[int, typer.Option(help="Port to listen on.")] = 8766,
+    host: Annotated[str, typer.Option(help="Address to bind; 0.0.0.0 serves the LAN too.")] = (
+        "0.0.0.0"
+    ),
+) -> None:
+    """Serve a page for checking the grade against the video and saving review.json."""
+    rd = _run_dir(run_dir)
+    needed = (rd.video_json, rd.match_json, rd.calibration_json, rd.grade_json, rd.overlay)
+    missing = [p.name for p in needed if not p.exists()]
+    if missing:
+        raise typer.BadParameter(f"{run_dir} is missing {', '.join(missing)}; run scout first")
+    serve_review(rd, host, port)
 
 
 def _xy(text: str, sep: str) -> tuple[float, float]:
