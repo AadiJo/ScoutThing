@@ -160,7 +160,18 @@ target untracked 30 s -> 39 s), because one robot's pieces then block each other
 MIN_TRACKLET_OBS = 3
 """Tracklets with fewer boxes are dropped: 0.3 s is too short to be checked."""
 MIN_TRACKLET_CONF = 0.35
-"""Tracklets whose median confidence is below this are dropped (the reference floor)."""
+"""Tracklets whose median confidence is below this are dropped (the reference floor), unless
+they pass the slow-and-steady test below."""
+LOW_TRACKLET_CONF = 0.25
+LOW_CONF_KEEP_S = 3.0
+"""A tracklet with a median confidence from LOW_TRACKLET_CONF (the box floor, CONF_MIN) up to
+MIN_TRACKLET_CONF is kept when it lasts LOW_CONF_KEEP_S by itself, before any join: a box
+stream that holds for seconds is an object, a brief one is noise. A robot parked in plain view
+for 22 s was boxed at 0.31 to 0.59 and dropped whole; its bumper number was readable throughout.
+The test is on the unjoined tracklet because letting every low-confidence piece into the joins
+rearranged other robots' tracks and cost one of them 28 s of labels in a match. On eighteen
+matches 54 of 67 such tracklets last under 1 s and two pass this test: that robot, and a
+3.5 s box after a match had ended."""
 JOIN_MAX_S = 2.0
 """Longest gap a join may bridge; beyond it too many robots could have come and gone."""
 END_WINDOW_S = 0.5
@@ -910,7 +921,11 @@ def track(run: RunDir) -> None:
     pieces = [
         p
         for p in raw
-        if len(p.idx) >= MIN_TRACKLET_OBS and np.median(obs.conf[p.idx]) >= MIN_TRACKLET_CONF
+        if len(p.idx) >= MIN_TRACKLET_OBS
+        and (
+            (conf := float(np.median(obs.conf[p.idx]))) >= MIN_TRACKLET_CONF
+            or (conf >= LOW_TRACKLET_CONF and obs.t[p.idx[-1]] - obs.t[p.idx[0]] >= LOW_CONF_KEEP_S)
+        )
     ]
     tracks, joins = _join(obs, pieces)
     tracks, dup_dropped = _drop_duplicates(obs, tracks)
