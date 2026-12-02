@@ -1,7 +1,8 @@
 """Where each robot was: the one place readers get robot positions and their team labels.
 
-    pos = load_positions(run)                  # main view + corner cameras
-    main = load_positions(run, corners=False)  # main view only
+    pos = load_positions(run)                   # main view + corner cameras + inferred
+    seen = load_positions(run, inferred=False)  # leave inferred stretches out
+    main = load_positions(run, corners=False)   # main view only
 
 `pos.tracks` has the `tracks.parquet` columns and `pos.segments` the `identity.json` label
 segments. With corners, the follow stage's corner tracks and labels are appended: robots
@@ -12,6 +13,12 @@ data only: `corners=False`). Corner tracks' `view` is the corner view, so a read
 ask for main-view positions only (`view == "main"`), and their track ids start at
 `CORNER_TRACK_ID_BASE`. A corner position is coarser than a main-view one (about 0.2 to
 0.35 m, smoothed) and has no main-view box.
+
+The follow stage also writes inferred stretches into the corner files (`state` `inferred`,
+`view` null, ids from `INFERRED_TRACK_ID_BASE`, `inferred` segments): a straight line across a
+hole no camera filled, where the robot probably was. Readers that turn positions into
+measured events (facts, grade) pass `inferred=False`; readers that show or score where each
+robot was keep them and can tell them apart by `state`.
 
 Every stage after the follow stage, the bench and the annotator read positions here; the
 track, identify and corners stages run before it and read `tracks.parquet` themselves.
@@ -36,14 +43,18 @@ class Positions:
     segments: list[LabelSegment]
 
 
-def load_positions(run: RunDir, corners: bool = True) -> Positions:
+def load_positions(run: RunDir, corners: bool = True, inferred: bool = True) -> Positions:
     """The main view's tracks and labels, plus the corner tracks when `corners` and the
-    follow stage has written them (a run folder without them gives the main view only)."""
+    follow stage has written them (a run folder without them gives the main view only), and
+    the follow stage's inferred stretches when `corners` and `inferred`."""
     tracks = read_tracks(run.tracks)
     segments = list(Identity.load(run.identity_json).segments)
     if corners and run.corner_tracks.exists() and run.corner_identity_json.exists():
         tracks = pl.concat([tracks, read_tracks(run.corner_tracks)])
         segments += CornerIdentity.load(run.corner_identity_json).segments
+    if not inferred:
+        tracks = tracks.filter(pl.col("state") != "inferred")
+        segments = [s for s in segments if s.source != "inferred"]
     return Positions(tracks, segments)
 
 

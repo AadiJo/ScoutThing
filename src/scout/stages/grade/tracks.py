@@ -56,8 +56,9 @@ class Others:
 
 def load_tracks(run: RunDir, match: MatchInfo) -> tuple[Target, Others]:
     """The target: samples inside identity segments labelled with it, minus frames two
-    tracks both claim. Others: every other sample, with its label."""
-    pos = load_positions(run)
+    tracks both claim. Others: every other sample, with its label. The follow stage's inferred
+    stretches are left out of both: nothing is charged from a position nobody saw."""
+    pos = load_positions(run, inferred=False)
     tracks = pos.tracks
     target = match.target_team
     named = [s for s in pos.segments if s.team is not None]

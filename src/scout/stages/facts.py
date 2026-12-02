@@ -10,7 +10,9 @@ Steps:
 1. The target's path is every track sample inside an identity segment labelled with the
    target team, in time order, within the match (auto start to teleop end), from the main
    view and the corner cameras (`scout.positions`). Frames where two tracks both claim the
-   target are dropped and reported as a gap, never averaged.
+   target are dropped and reported as a gap, never averaged. The follow stage's inferred
+   stretches are left out: a position nobody saw makes no stop, stall, crossing or contact,
+   and the hole it bridges stays a `gap` fact with its own `inference`.
 2. Samples further apart than GAP_S are not linked: nothing is measured across them, and
    the hole is a `gap` fact. Speed is the straight-line distance over SPEED_WINDOW_S of
    consecutive samples, so it is never taken across a missing sample, times the match's
@@ -430,7 +432,7 @@ class Ctx:
 def _load(run: RunDir) -> Ctx:
     """Read the inputs and build the target's path and the other tracks."""
     match = MatchInfo.load(run.match_json)
-    pos = load_positions(run)
+    pos = load_positions(run, inferred=False)
     tracks = pos.tracks
     t0, t1 = match.auto_start_t, match.teleop_end_t
     rate = match.clock_rate or 1.0
@@ -2269,7 +2271,11 @@ def build(run: RunDir) -> tuple[Facts, Ctx]:
     ]
     facts.sort(key=lambda f: (f.t_start, f.kind != "phase", f.id))
     coverage = _coverage(ctx, ctx.t0, ctx.t1, gaps)
-    sources = {s.source for s in load_positions(run).segments if s.team == ctx.match.target_team}
+    sources = {
+        s.source
+        for s in load_positions(run, inferred=False).segments
+        if s.team == ctx.match.target_team
+    }
     out = Facts(
         team=ctx.match.target_team,
         alliance=ctx.alliance,

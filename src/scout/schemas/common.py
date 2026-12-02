@@ -68,7 +68,8 @@ class SchemaError(ValueError):
 class TableSpec:
     """Declared columns of one parquet table. `read` and `write` both reject a frame
     whose column names or dtypes differ from the spec, and return/write columns in
-    spec order. Enum columns also reject values outside their categories.
+    spec order. Enum columns also reject values outside their categories. A spec may add
+    Enum categories at the end; `read` casts files written before that up.
     """
 
     name: str
@@ -89,7 +90,18 @@ class TableSpec:
         return df.select(list(self.columns))
 
     def read(self, path: Path) -> pl.DataFrame:
-        return self.check(pl.read_parquet(path))
+        """The table at `path`. An Enum column written before the spec gained categories
+        (its categories a leading part of the spec's) is cast up, so older files still load."""
+        df = pl.read_parquet(path)
+        older = [
+            pl.col(c).cast(want)
+            for c, want in self.columns.items()
+            if isinstance(want, pl.Enum)
+            and isinstance(got := df.schema.get(c), pl.Enum)
+            and got != want
+            and want.categories.to_list()[: len(got.categories)] == got.categories.to_list()
+        ]
+        return self.check(df.with_columns(older) if older else df)
 
     def write(self, path: Path, df: pl.DataFrame) -> None:
         checked = self.check(df)
