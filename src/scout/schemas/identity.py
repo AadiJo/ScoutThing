@@ -24,6 +24,7 @@ LabelSource = Literal[
     "corner_overlap",
     "corner_handoff",
     "corner_carried",
+    "inferred",
     "no_reads",
     "below_rule",
     "conflict",
@@ -52,6 +53,9 @@ LabelSource = Literal[
   began (or ended). See `scout.stages.follow`.
 - `corner_carried`: in corner_identity.json on a main-view track: a stretch identify left
   unlabelled (not `conflict`) on which a labelled corner track rode, the only robot there.
+- `inferred`: in corner_identity.json on an inferred stretch (`state` `inferred` samples):
+  the team labelled on the samples either side of the hole it bridges. See
+  `scout.stages.follow`.
 - `no_reads` (team null): no bumper read joins this stretch of track.
 - `below_rule` (team null): reads join it, but not enough agreeing named reads.
 - `conflict` (team null): the track holds named reads of two teams around this stretch, or
@@ -158,10 +162,12 @@ CORNER_IDENTITY_FILE = "corner_identity.json"
 
 class CornerIdentity(StageFile):
     """Label segments written by the follow stage: of the corner tracks
-    (`corner_tracks.parquet`), and `corner_carried` segments on main-view tracks. Read them
-    with the main view's through `scout.positions.load_positions`."""
+    (`corner_tracks.parquet`), `corner_carried` segments on main-view tracks, and `inferred`
+    segments on inferred stretches. Read them with the main view's through
+    `scout.positions.load_positions`. Version 2 added `inferred` segments; version 1 files have
+    none and still load."""
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[1, 2] = 2
     segments: list[LabelSegment]
 
 

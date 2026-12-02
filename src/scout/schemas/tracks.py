@@ -2,7 +2,8 @@
 track per sampled frame where the track exists. `corner_tracks.parquet`, written by the follow
 stage, has the same columns: robots placed through a corner camera in frames where the main
 view had no sample of them (`view` is the corner view, `track_id` at least
-`CORNER_TRACK_ID_BASE`). Read both through `scout.positions.load_positions`.
+`CORNER_TRACK_ID_BASE`), and inferred stretches (`state` `inferred`, below). Read both through
+`scout.positions.load_positions`.
 
 A track is one robot for as long as the track stage is sure it is the same robot. Tracks
 end wherever that is in doubt (crossings, occlusion, long gaps), so one robot usually has
@@ -15,7 +16,12 @@ is a consequence of the tracking, not a guarantee.
 - `x`, `y` are the smoothed robot centre on the carpet. When a whole-robot box was paired
   with the source bumper box, the measured position mixes both boxes' placements, so it need
   not sit at the source box's centre.
-- `state` is `measured` when a box backs the sample, `interpolated` inside a short gap.
+- `state` is `measured` when a box backs the sample, `interpolated` inside a short gap of
+  one track. `inferred` (corner_tracks.parquet only, `track_id` at least
+  `INFERRED_TRACK_ID_BASE`, `view`, box, `kind` and `partial` null): the follow stage's
+  straight line between two samples of one team across a hole no camera filled, written only
+  where no other robot could be confused with it. It says where the robot probably was, not
+  where it was seen: the facts and grade stages leave it out.
 - `view`, `x1`..`y2` (full-frame pixels) and `conf` are the measured sample's source box,
   for cropping and weighting; null on interpolated rows. When duplicate boxes on one robot
   were merged, the box is their union and `conf` their maximum.
@@ -37,7 +43,7 @@ from scout.schemas.common import ALLIANCES, VIEW_NAMES, TableSpec
 from scout.schemas.detections import KIND
 
 COLOR = pl.Enum([*ALLIANCES, "unknown"])
-STATE = pl.Enum(["measured", "interpolated"])
+STATE = pl.Enum(["measured", "interpolated", "inferred"])
 VIEW = pl.Enum(VIEW_NAMES)
 
 TRACKS = TableSpec(
@@ -64,6 +70,9 @@ TRACKS = TableSpec(
 CORNER_TRACKS_FILE = "corner_tracks.parquet"
 CORNER_TRACK_ID_BASE = 1_000_000
 """Corner track ids start here, clear of the track stage's."""
+INFERRED_TRACK_ID_BASE = 2_000_000
+"""Ids of the follow stage's inferred stretches (`state` `inferred`) start here, clear of the
+corner tracks'."""
 
 read_tracks = TRACKS.read
 write_tracks = TRACKS.write

@@ -298,7 +298,8 @@ def _dashed(img: Image, pts: F64, color: BGR, thick: int) -> None:
 
 def _draw_video(panel: Image, offset: PixelRect, poses: Sequence[_Pose], cam: Camera) -> None:
     """Boxes on the main panel: solid box for a measured stretch, dashed carpet footprint
-    (from the field position) for an interpolated one. Target last, so it sits on top."""
+    (from the field position) for an interpolated or inferred one. Target last, so it sits on
+    top."""
     half = ROBOT_FOOTPRINT_M / 2
     corners = np.array(
         [[-half, -half, 0.0], [half, -half, 0.0], [half, half, 0.0], [-half, half, 0.0]]
@@ -369,8 +370,8 @@ def _draw_map(
 ) -> None:
     """Active hubs outlined (white outside the alliance colour, which alone vanishes on
     the map art's coloured stripes), then each robot's trail and dot, filled when measured and
-    hollow when interpolated, or a white-edged square when a corner camera placed it; labels
-    beside them. Target last."""
+    hollow when interpolated or inferred, or a white-edged square when a corner camera placed
+    it; labels beside them. Target last."""
     for name in hubs or ():
         hub = HUBS[name]
         c = geom.to_px(np.array([[hub.x0, hub.y0], [hub.x1, hub.y1]]))
@@ -456,7 +457,8 @@ def _draw_status(
     x = _text(card, f"target {match.target_team}", (8, y), BLACK, TARGET, SMALL_SCALE)
     note = "" if shown else "not labelled now   "
     legend = (
-        f"{note}solid = measured   dashed / hollow = interpolated   square = corner camera   "
+        f"{note}solid = measured   dashed / hollow = interpolated or inferred   "
+        "square = corner camera   "
         "t# = unlabelled"
     )
     cv2.putText(card, legend, (x + 4, y), FONT, SMALL_SCALE, GREY, 1, cv2.LINE_AA)

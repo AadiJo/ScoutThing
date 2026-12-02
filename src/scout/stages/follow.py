@@ -1,10 +1,11 @@
 """follow: reads tracks.parquet, identity.json, reads.parquet, detections.parquet,
-corner_calibration.json, match.json.
+corner_calibration.json, calibration.json, match.json.
 
 Writes corner_tracks.parquet (`tracks.parquet` columns, see `scout.schemas.tracks`) and
 corner_identity.json (`CornerIdentity`): robots followed through the corner cameras in frames
-where the main view has no sample of them, with a team only on evidence, and corner labels
-carried onto main-view tracks identify left unlabelled. Read them with the
+where the main view has no sample of them, with a team only on evidence, corner labels
+carried onto main-view tracks identify left unlabelled, and inferred stretches across holes
+no camera filled (step 7). Read them with the
 main view's through `scout.positions.load_positions`; this stage never changes the track or
 identify stages' files, and a main-view sample is never replaced or moved.
 
@@ -59,6 +60,22 @@ corner view (corners stage) on its own:
    team's label within CARRY_GUARD_S of it, or when another carried run gives the track
    another team, or the team another track, at the same time. Main-view positions stay as
    they are; only the label is added.
+7. Inferred stretches (`infer`). Where a team's labelled samples (main view and corner, after
+   steps 1-6) leave a hole of at most INFER_MAX_S that it could drive across at MAX_SPEED_MPS,
+   each sampled frame of the hole gets the straight-line position between the two sides, as
+   `state` `inferred` (no box, `view` null) with an `inferred` segment naming the team, but
+   only where no other robot could be confused with it there:
+   - no unlabelled sample (main or corner) within INFER_CLEAR_M;
+   - every other roster team with a labelled sample anywhere in the match is shown elsewhere:
+     its nearest labelled sample before or after is further than INFER_CLEAR_M plus driving
+     at MAX_SPEED_MPS for the time between (a team never labelled gives nothing to place it
+     by, and is guarded only by the rules before and after this one);
+   - in the main view, the robot's outline there overlaps no detector box of that frame and
+     no other robot's outline by INFER_IMAGE_OVERLAP of the smaller box.
+   An inferred position is a guess at where the robot was: the facts and grade stages leave it
+   out. On the four truth-marked comparison matches, every way of bridging tried without these
+   rules gave some hidden or unboxed robot another team's position (Curie's 46 wrong-team
+   samples became 54 to 113).
 
 The two corner cameras' trusted ranges do not overlap on CapCity, so each view is followed on
 its own. On the sixteen CapCity matches, hiding labelled main-view stretches the corner sees
@@ -82,10 +99,13 @@ from scout.camera import Camera
 from scout.games.rebuilt2026 import (
     BUMP_HEIGHT_M,
     BUMPER_CENTER_HEIGHT_M,
+    BUMPER_Z0_M,
+    BUMPER_Z1_M,
     BUMPS,
     FIELD_LENGTH_M,
     FIELD_WIDTH_M,
     HUBS,
+    ROBOT_FOOTPRINT_M,
 )
 from scout.positions import with_teams
 from scout.run import RunDir, Stage
@@ -103,6 +123,7 @@ from scout.schemas.match import MatchInfo
 from scout.schemas.tracks import (
     COLOR,
     CORNER_TRACK_ID_BASE,
+    INFERRED_TRACK_ID_BASE,
     KIND,
     STATE,
     TRACKS,
@@ -154,6 +175,24 @@ MIN_WRITTEN_S = 0.5
 STILL_SPAN_M = 0.5
 """An unlabelled tracklet the main view never saw that stays within this is not written: on
 CapCity these are fixtures (fuel frames by the walls) boxed as bumpers for whole minutes."""
+
+# Inferred stretches (step 7).
+INFER_MAX_S = 2.0
+"""Longest hole an inferred stretch bridges: the track stage's JOIN_MAX_S, the longest hole it
+already treats as one robot's motion. On the four truth-marked comparison matches, inferred
+time labelled but more than 1 m from its robot (bench, 1 m gate) was 0.6 s at 1 s (41 truth
+samples newly covered), 4.5 s at 2 s (172) and 10.5 s at 5 s (313): the straight line stops
+following the robot."""
+INFER_CLEAR_M = 2.0
+"""Another robot that could be within this of an inferred spot could be the robot there:
+touching robots stand 0.95 to 1.34 m apart, plus about 0.35 m placement error on each. At
+1.5 m, two robots hidden behind one hub (Curie) gave the hidden truth robot the other's
+inferred position."""
+INFER_IMAGE_OVERLAP = 0.1
+"""An inferred spot whose robot outline in the main view overlaps any box there (a detector
+box at any confidence, or another robot's outline) by this share of the smaller box is not
+written: whatever the picture shows there could be the robot, or hide another behind it. At
+0.25 (Curie) an inferred robot behind the hub landed on an unboxed robot beside it."""
 
 
 @dataclass
@@ -872,19 +911,186 @@ def tables(
     return df, CornerIdentity(segments=segs + carried)
 
 
+def _outline(cam: Camera, xy: F64) -> F64:
+    """(n, 4) main-view boxes around a robot's bumper band (a ROBOT_FOOTPRINT_M square, square
+    to the field) centred on each field point."""
+    h = ROBOT_FOOTPRINT_M / 2
+    sq = np.array([[-h, -h, 0.0], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]])
+    pts = np.concatenate(
+        [np.c_[xy, np.full(len(xy), z)][:, None, :] + sq[None] for z in (BUMPER_Z0_M, BUMPER_Z1_M)],
+        1,
+    )
+    uv = cam.project(pts)
+    return np.concatenate([uv.min(1), uv.max(1)], 1)
+
+
+def _overlaps(a: F64, boxes: F64) -> bool:
+    """Box `a` overlaps any of `boxes` by INFER_IMAGE_OVERLAP of the smaller box's area."""
+    if not len(boxes):
+        return False
+    w = np.clip(np.minimum(a[2], boxes[:, 2]) - np.maximum(a[0], boxes[:, 0]), 0.0, None)
+    h = np.clip(np.minimum(a[3], boxes[:, 3]) - np.maximum(a[1], boxes[:, 1]), 0.0, None)
+    area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    small = np.minimum((a[2] - a[0]) * (a[3] - a[1]), area)
+    return bool((w * h >= INFER_IMAGE_OVERLAP * small).any())
+
+
+def infer(
+    known: pl.DataFrame,
+    segments: list[LabelSegment],
+    main_boxes: pl.DataFrame,
+    cam: Camera,
+    match: MatchInfo,
+) -> tuple[pl.DataFrame, list[LabelSegment], Counter[str]]:
+    """Step 7: inferred stretches across holes in a team's positions.
+
+    `known` is every main-view and corner sample with `segments` naming them; `main_boxes` the
+    main view's detector boxes. Returns the inferred rows (`tracks.parquet` columns), their
+    `inferred` segments, and how many candidate samples each rule turned down."""
+    lab = with_teams(known, segments)
+    frames = np.unique(known["frame"].to_numpy())
+    step = int(np.median(np.diff(frames)))
+    some = known.filter(pl.col("t") > 0).row(0, named=True)
+    fps = float(some["frame"]) / float(some["t"])
+    roster = [r.team for r in match.roster]
+    by_team: dict[int, tuple[I64, F64, list[str]]] = {}
+    for tm in roster:
+        g = lab.filter(pl.col("team") == tm).sort("frame")
+        once = g.filter(pl.col("frame").is_unique())
+        by_team[tm] = (
+            once["frame"].to_numpy().astype(np.int64),
+            once.select("x", "y").to_numpy().astype(np.float64),
+            [str(c) for c in once["color"].to_list()],
+        )
+    rows_at: dict[int, pl.DataFrame] = {
+        int(f): g for (f,), g in lab.group_by("frame") if isinstance(f, int)
+    }
+    boxes_at: dict[int, F64] = {
+        int(f): g.select("x1", "y1", "x2", "y2").to_numpy().astype(np.float64)
+        for (f,), g in main_boxes.group_by("frame")
+        if isinstance(f, int)
+    }
+    turned: Counter[str] = Counter()
+    placed: dict[int, list[F64]] = {}
+    out_rows: list[pl.DataFrame] = []
+    out_segs: list[LabelSegment] = []
+
+    def clear(tm: int, f: int, p: F64) -> bool:
+        """No other robot could be at `p` in frame `f` (see the module docstring, step 7)."""
+        here = rows_at.get(f)
+        if here is not None:
+            other = here.filter(pl.col("team").is_null() | (pl.col("team") != tm))
+            unl = other.filter(pl.col("team").is_null()).select("x", "y").to_numpy()
+            if len(unl) and bool((np.linalg.norm(unl - p, axis=1) < INFER_CLEAR_M).any()):
+                turned["unlabelled robot near"] += 1
+                return False
+        for t2 in roster:
+            ff, xx, _ = by_team[t2]
+            if t2 == tm or not len(ff):
+                continue
+            i = int(np.searchsorted(ff, f))
+            sides = [j for j in (i - 1, i) if 0 <= j < len(ff)]
+            reach = [INFER_CLEAR_M + MAX_SPEED_MPS * abs(f - int(ff[j])) / fps for j in sides]
+            if not any(
+                float(np.linalg.norm(xx[j] - p)) > r for j, r in zip(sides, reach, strict=True)
+            ):
+                turned["another team could be there"] += 1
+                return False
+        others = [boxes_at.get(f, np.zeros((0, 4))), *placed.get(f, [])]
+        if here is not None:
+            o = here.filter(pl.col("team").is_null() | (pl.col("team") != tm))
+            if len(o):
+                others.append(_outline(cam, o.select("x", "y").to_numpy().astype(np.float64)))
+        if _overlaps(_outline(cam, p[None])[0], np.concatenate(others)):
+            turned["something in the picture there"] += 1
+            return False
+        return True
+
+    for tm in roster:
+        ff, xx, colors = by_team[tm]
+        for i in range(len(ff) - 1):
+            f0, f1 = int(ff[i]), int(ff[i + 1])
+            hole = f1 - f0
+            if hole <= step or hole > INFER_MAX_S * fps + 1e-6:
+                continue
+            if float(np.linalg.norm(xx[i + 1] - xx[i])) / (hole / fps) > MAX_SPEED_MPS:
+                turned["too far to drive"] += 1
+                continue
+            held = set(
+                lab.filter(
+                    (pl.col("team") == tm) & (pl.col("frame") > f0) & (pl.col("frame") < f1)
+                )["frame"].to_list()
+            )
+            ok: list[tuple[int, F64]] = []
+            for f in range(f0 + step, f1, step):
+                if f in held:  # two samples claim the team here: not a hole
+                    continue
+                p = xx[i] + (f - f0) / hole * (xx[i + 1] - xx[i])
+                if clear(tm, f, p):
+                    ok.append((f, p))
+            fr = np.array([f for f, _ in ok], np.int64)
+            for g in np.split(np.arange(len(ok)), np.flatnonzero(np.diff(fr) > step) + 1):
+                if not len(g):
+                    continue
+                tid = INFERRED_TRACK_ID_BASE + len(out_segs)
+                gf = fr[g]
+                gxy = np.array([ok[k][1] for k in g.tolist()])
+                for k in g.tolist():
+                    placed.setdefault(ok[k][0], []).append(_outline(cam, ok[k][1][None]))
+                n = len(g)
+                none32 = pl.Series([None] * n, dtype=pl.Float32)
+                out_rows.append(
+                    pl.DataFrame(
+                        {
+                            "track_id": pl.Series([tid] * n, dtype=pl.Int32),
+                            "color": pl.Series([colors[i]] * n, dtype=COLOR),
+                            "frame": pl.Series(gf, dtype=pl.Int64),
+                            "t": pl.Series(gf / fps, dtype=pl.Float64),
+                            "x": pl.Series(gxy[:, 0], dtype=pl.Float64),
+                            "y": pl.Series(gxy[:, 1], dtype=pl.Float64),
+                            "state": pl.Series(["inferred"] * n, dtype=STATE),
+                            "view": pl.Series([None] * n, dtype=VIEW),
+                            "x1": none32,
+                            "y1": none32,
+                            "x2": none32,
+                            "y2": none32,
+                            "conf": none32,
+                            "kind": pl.Series([None] * n, dtype=KIND),
+                            "partial": pl.Series([None] * n, dtype=pl.Boolean),
+                        }
+                    )
+                )
+                out_segs.append(
+                    LabelSegment(
+                        track_id=tid,
+                        frame_start=int(gf[0]),
+                        frame_end=int(gf[-1]),
+                        t_start=float(gf[0] / fps),
+                        t_end=float(gf[-1] / fps),
+                        team=tm,
+                        confidence=0.0,
+                        source="inferred",
+                        n_reads=0,
+                    )
+                )
+    df = pl.concat(out_rows) if out_rows else pl.DataFrame(schema=dict(TRACKS.columns))
+    return df, out_segs, turned
+
+
 def follow(run: RunDir) -> None:
     match = MatchInfo.load(run.match_json)
     cal = CornerCalibrations.load(run.corner_calibration_json)
-    follows, carried = follow_views(
-        read_tracks(run.tracks),
-        list(Identity.load(run.identity_json).segments),
-        corner_boxes(run),
-        cal,
-        match,
-    )
+    tracks = read_tracks(run.tracks)
+    segments = list(Identity.load(run.identity_json).segments)
+    follows, carried = follow_views(tracks, segments, corner_boxes(run), cal, match)
     df, ident = tables(follows, carried)
-    write_tracks(run.corner_tracks, df)
-    ident.save(run.corner_identity_json)
+    main_boxes = read_detections(run.detections).filter(pl.col("view") == "main")
+    cam = Camera.load(run.calibration_json, "main")
+    inf, inf_segs, turned = infer(
+        pl.concat([tracks, df]), segments + ident.segments, main_boxes, cam, match
+    )
+    write_tracks(run.corner_tracks, pl.concat([df, inf]))
+    CornerIdentity(segments=[*ident.segments, *inf_segs]).save(run.corner_identity_json)
     dt = 1.0 / SAMPLE_HZ
     for view in CORNER_VIEWS:
         if view not in cal.views:
@@ -908,6 +1114,23 @@ def follow(run: RunDir) -> None:
             + f"; labels dropped {dict(dropped)}"
         )
     print(f"follow: carried onto main tracks {sum(s.t_end - s.t_start for s in carried):.1f} s")
+    by_team = (
+        inf.join(
+            pl.DataFrame(
+                {"track_id": [s.track_id for s in inf_segs], "team": [s.team for s in inf_segs]},
+                schema={"track_id": pl.Int32, "team": pl.Int64},
+            ),
+            on="track_id",
+        )
+        .group_by("team")
+        .len()
+        .sort("team")
+    )
+    print(
+        f"follow: inferred {len(inf) * dt:.1f} s in {len(inf_segs)} stretches ("
+        + ", ".join(f"{tm} {k * dt:.1f} s" for tm, k in by_team.iter_rows())
+        + f"); candidate samples turned down: {dict(turned)}"
+    )
 
 
 STAGE = Stage(
@@ -918,6 +1141,7 @@ STAGE = Stage(
         r.reads,
         r.detections,
         r.corner_calibration_json,
+        r.calibration_json,
         r.match_json,
     ),
     outputs=lambda r: (r.corner_tracks, r.corner_identity_json),
