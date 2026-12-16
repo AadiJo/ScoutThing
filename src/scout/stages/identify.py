@@ -28,6 +28,7 @@ replace a number-read label and are marked `appearance*` in `source`.
 from __future__ import annotations
 
 import itertools
+import math
 import random
 import resource
 import time
@@ -42,7 +43,7 @@ from numpy.typing import NDArray
 from scipy.spatial import KDTree  # pyright: ignore[reportMissingTypeStubs]
 
 from scout.assets import asset
-from scout.readers.digits import Crop, DigitReader
+from scout.readers.digits import COMB_RATIO, Crop, DigitReader, comb_ratio
 from scout.readers.embedder import Embedder
 from scout.run import RunDir, Stage
 from scout.schemas.common import ViewName
@@ -308,6 +309,53 @@ class _Embeds:
     vecs: NDArray[np.float32]
 
 
+WOVEN_SAMPLE_HZ = 1.0
+WOVEN_MOVING_MPS = 1.0
+WOVEN_MIN_CUTS = 20
+WOVEN_SHARE = 0.1
+"""The video is woven (interlaced, then encoded as progressive frames) when at least WOVEN_SHARE
+of the bumper boxes of robots driving WOVEN_MOVING_MPS or faster, sampled at WOVEN_SAMPLE_HZ, are
+combed (`COMB_RATIO`), given WOVEN_MIN_CUTS of them. Only moving robots are asked: weaving
+combs what moves, and a still object with fine horizontal stripes (a wall banner the bumper
+detector boxes) reads as combed in clean footage. Deciding once per video keeps clean footage
+read exactly as before."""
+
+
+def _woven(run: RunDir, info: VideoInfo, match: MatchInfo, tracks: pl.DataFrame) -> bool:
+    """Whether moving bumpers in this video are combed (see WOVEN_SHARE)."""
+    panel = match.views["main"]
+    step = max(1, round(info.fps / WOVEN_SAMPLE_HZ))
+    moving = (
+        tracks.filter((pl.col("state") == "measured") & (pl.col("kind") == "bumper"))
+        .sort("track_id", "frame")
+        .with_columns(
+            (
+                (
+                    (pl.col("x") - pl.col("x").shift(1).over("track_id")) ** 2
+                    + (pl.col("y") - pl.col("y").shift(1).over("track_id")) ** 2
+                ).sqrt()
+                / (pl.col("t") - pl.col("t").shift(1).over("track_id"))
+            ).alias("mps")
+        )
+        .filter((pl.col("mps") >= WOVEN_MOVING_MPS) & (pl.col("frame") % step == 0))
+    )
+    by_frame: dict[int, list[list[float]]] = {}
+    for fr, x1, y1, x2, y2 in moving.select("frame", "x1", "y1", "x2", "y2").iter_rows():
+        by_frame.setdefault(int(fr), []).append([float(x1), float(y1), float(x2), float(y2)])
+    combed = total = 0
+    if sum(len(v) for v in by_frame.values()) < WOVEN_MIN_CUTS:
+        return False
+    for f in frames(run.video, info, sample_hz=WOVEN_SAMPLE_HZ):
+        for box in by_frame.get(f.frame, []):
+            x0 = max(panel.x, math.floor(box[0]))
+            y0 = max(panel.y, math.floor(box[1]))
+            x1 = min(panel.x + panel.w, math.ceil(box[2]))
+            y1 = min(panel.y + panel.h, math.ceil(box[3]))
+            total += 1
+            combed += int(comb_ratio(f.image[y0:y1, x0:x1]) > COMB_RATIO)
+    return total >= WOVEN_MIN_CUTS and combed / total >= WOVEN_SHARE
+
+
 def _read_boxes(
     run: RunDir, info: VideoInfo, match: MatchInfo, tracks: pl.DataFrame, timer: _Timer
 ) -> tuple[pl.DataFrame, dict[int, NDArray[np.uint8]], _Embeds]:
@@ -320,9 +368,13 @@ def _read_boxes(
         .filter(pl.col("kind") == "bumper")
         .sort("frame", "view", "conf", descending=[False, False, True])
     )
+    mark = time.perf_counter()
+    woven = _woven(run, info, match, tracks)
+    if woven:
+        print("identify: woven interlaced video, combed bumper cuts are read from one field")
+    mark = timer.add("woven check", mark)
     cuda = torch.cuda.is_available()
     device = torch.device("cuda" if cuda else "cpu")
-    mark = time.perf_counter()
     reader = DigitReader.load(asset("digits"), device)
     embedder = Embedder.load(asset("embedder"), device)
     mark = timer.add("load model", mark)
@@ -391,7 +443,7 @@ def _read_boxes(
         n_frames += 1
         for i in range(*span):
             view = views[i]
-            img = reader.model_input(f.image, boxes[i].tolist(), match.views[view], CROP)
+            img = reader.model_input(f.image, boxes[i].tolist(), match.views[view], CROP, woven)
             pending_rows.append(i)
             pending.append(img)
             # uniform reservoir of CHECK_POOL candidate check crops per view

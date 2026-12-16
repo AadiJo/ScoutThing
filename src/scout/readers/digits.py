@@ -9,10 +9,12 @@ on bumper boxes), clamped to its camera panel, and resizes it to 32x128 RGB with
 OpenCV interpolation as training. Crops are prepared on the CPU (each is a few hundred
 pixels) and scored in GPU batches.
 
-Ported from frc-vision-scorer's web/students/digit_reader.py. The source de-interlaces
-each crop first (bumper_register.deinterlace_crop, when `comb_ratio` > 0.9). That step is
-not ported: a woven interlaced video would need it at the top of `model_input`, and the
-identify stage refuses interlaced video until it exists.
+Ported from frc-vision-scorer's web/students/digit_reader.py.
+
+Some broadcasts are interlaced and then encoded as progressive frames, so every frame weaves
+two instants 1/60 s apart and a moving bumper is combed into stripes; the container still says
+progressive. For a video the caller has found to be woven, `model_input` measures the combing
+of each cut (`comb_ratio`) and reads one field of a combed one (`one_field`).
 """
 
 from __future__ import annotations
@@ -33,7 +35,41 @@ from scout.readers.parseq import PARSeq, encode_strings
 from scout.schemas.common import PixelRect
 
 IMG_H, IMG_W = 32, 128
+COMB_RATIO = 0.75
+"""A cut whose `comb_ratio` is above this is combed. About 4,300 bumper cuts of moving robots
+from seventeen clean matches all read 0.70 or less; in a woven interlaced match 65% of such
+cuts read above 0.75 (up to 1.88). A still object with fine horizontal stripes can also read
+high, which is why the caller decides per video from moving robots only."""
+MIN_COMB_ROWS = 6
+"""Cuts shorter than this are not measured: too few rows for the two row differences."""
 CHECKPOINT_ARCH = "parseq-base digits"
+
+
+def comb_ratio(cut: NDArray[np.uint8]) -> float:
+    """Mean difference between neighbouring rows over the mean difference between rows two
+    apart, on the grey cut. In a woven interlaced frame neighbouring rows come from different
+    instants, so on a moving object they differ more than rows of one field do. 0 for a cut
+    under MIN_COMB_ROWS rows."""
+    if cut.shape[0] < MIN_COMB_ROWS:
+        return 0.0
+    grey = cv2.cvtColor(cut, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    near = float(np.abs(grey[1:] - grey[:-1]).mean())
+    same_field = float(np.abs(grey[2:] - grey[:-2]).mean())
+    return near / (same_field + 1e-3)
+
+
+def one_field(cut: NDArray[np.uint8]) -> NDArray[np.uint8]:
+    """The sharper of a woven cut's two fields (more change along its rows), stretched back to
+    the cut's height: one instant instead of two."""
+
+    def edges(field: NDArray[np.uint8]) -> float:
+        grey = cv2.cvtColor(field, cv2.COLOR_BGR2GRAY).astype(np.float32)
+        return float(np.abs(np.diff(grey, axis=1)).mean())
+
+    even, odd = cut[0::2], cut[1::2]
+    field = even if edges(even) >= edges(odd) else odd
+    h, w = cut.shape[:2]
+    return np.asarray(cv2.resize(field, (w, h), interpolation=cv2.INTER_LINEAR), np.uint8)
 
 
 class _Config(BaseModel):
@@ -127,14 +163,22 @@ class DigitReader:
         return x0, y0, x1, y1
 
     def model_input(
-        self, image: NDArray[np.uint8], box: Sequence[float], panel: PixelRect, crop: Crop
+        self,
+        image: NDArray[np.uint8],
+        box: Sequence[float],
+        panel: PixelRect,
+        crop: Crop,
+        woven: bool = False,
     ) -> NDArray[np.uint8]:
-        """The 32x128 RGB uint8 image the model reads for one box of a full BGR frame."""
+        """The 32x128 RGB uint8 image the model reads for one box of a full BGR frame. In a
+        `woven` video a combed cut is read from one field."""
         x0, y0, x1, y1 = self.crop_rect(box, panel, crop)
         cut = image[y0:y1, x0:x1]
         h, w = cut.shape[:2]
         if h < 1 or w < 1:
             return np.zeros((IMG_H, IMG_W, 3), np.uint8)
+        if woven and comb_ratio(cut) > COMB_RATIO:
+            cut = one_field(cut)
         interp = cv2.INTER_AREA if (w > IMG_W and h > IMG_H) else cv2.INTER_CUBIC
         rgb = cv2.cvtColor(cut, cv2.COLOR_BGR2RGB)
         return np.asarray(cv2.resize(rgb, (IMG_W, IMG_H), interpolation=interp), np.uint8)
